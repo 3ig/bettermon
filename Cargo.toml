@@ -1,0 +1,20 @@
+[package]
+name = "cosmic-ext-applet-bettermon"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A beautiful system monitor applet for the COSMIC panel"
+
+[dependencies]
+sysinfo = "0.40"
+nvml-wrapper = "0.13"
+serde = { version = "1", features = ["derive"] }
+
+[dependencies.libcosmic]
+git = "https://github.com/pop-os/libcosmic"
+default-features = false
+features = ["applet", "applet-token", "tokio", "wayland", "dbus-config"]
+
+[profile.release]
+lto = "thin"
+opt-level = 3

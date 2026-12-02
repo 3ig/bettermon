@@ -1,0 +1,14 @@
+[Desktop Entry]
+Name=Bettermon
+Comment=Beautiful system monitor for the COSMIC panel
+Type=Application
+Exec=cosmic-ext-applet-bettermon
+Terminal=false
+Categories=COSMIC;
+Keywords=COSMIC;Applet;Monitor;System;CPU;GPU;Memory;Network;Disk;Temperature;
+Icon=io.github.bettermon.CosmicAppletBettermon
+NoDisplay=true
+X-CosmicApplet=true
+X-CosmicShrinkable=true
+X-CosmicHoverPopup=Auto
+X-HostWaylandDisplay=true

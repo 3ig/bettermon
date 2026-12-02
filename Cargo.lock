@@ -954,6 +954,7 @@ dependencies = [
  "libcosmic",
  "nvml-wrapper",
  "serde",
+ "serde_json",
  "sysinfo",
 ]
 

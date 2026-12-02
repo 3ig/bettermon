@@ -2,13 +2,16 @@
 name = "cosmic-ext-applet-bettermon"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license = "GPL-3.0-only"
+repository = "https://github.com/3ig/bettermon"
+homepage = "https://github.com/3ig/bettermon"
 description = "A beautiful system monitor applet for the COSMIC panel"
 
 [dependencies]
 sysinfo = "0.40"
 nvml-wrapper = "0.13"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [dependencies.libcosmic]
 git = "https://github.com/pop-os/libcosmic"

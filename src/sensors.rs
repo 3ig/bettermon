@@ -7,8 +7,6 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use nvml_wrapper::Nvml;
-use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
 use sysinfo::{Disks, Networks, ProcessRefreshKind, ProcessesToUpdate, System};
 
 #[derive(Debug, Clone, Default)]
@@ -49,21 +47,13 @@ impl MemSnap {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct GpuSnap {
-    pub name: String,
-    pub util: f32,
-    pub mem_util: f32,
-    pub vram_used: u64,
-    pub vram_total: u64,
-    pub temp: Option<f32>,
-    pub power_w: Option<f32>,
-    pub power_limit_w: Option<f32>,
-    pub clock_mhz: Option<u32>,
-    pub max_clock_mhz: Option<u32>,
-    pub mem_clock_mhz: Option<u32>,
-    pub fan_pct: Option<u32>,
-    pub encoder: Option<f32>,
+pub use crate::gpu::GpuSnap;
+
+impl Snapshot {
+    /// The GPU picked in settings (by id), else the first (discrete first).
+    pub fn gpu(&self, id: Option<&str>) -> Option<&GpuSnap> {
+        id.and_then(|id| self.gpus.iter().find(|g| g.id == id)).or_else(|| self.gpus.first())
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -77,6 +67,8 @@ pub struct NetSnap {
     pub ipv6: Option<String>,
     pub mac: Option<String>,
     pub link_mbps: Option<u32>,
+    /// Physical interfaces available for selection.
+    pub ifaces: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -120,18 +112,33 @@ pub struct ProcInfo {
     /// Fraction of the whole machine (0..=1).
     pub cpu: f32,
     pub mem: u64,
+    pub read_bps: f64,
+    pub write_bps: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Battery {
+    pub name: String,
+    pub pct: Option<u8>,
+    pub level: Option<String>,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub cpu: CpuSnap,
     pub mem: MemSnap,
-    pub gpu: Option<GpuSnap>,
+    pub gpus: Vec<GpuSnap>,
     pub net: NetSnap,
     pub disk: DiskSnap,
     pub temps: Vec<TempReading>,
     pub fans: Vec<FanReading>,
     pub procs: Vec<ProcInfo>,
+    pub gpu_procs: Vec<(String, u64)>,
+    /// Peripheral batteries (mice, keyboards…).
+    pub batteries: Vec<Battery>,
+    /// Laptop/system batteries and AC state.
+    pub power: crate::power::PowerSnap,
     pub uptime_secs: u64,
     pub hostname: String,
     pub os: String,
@@ -152,7 +159,7 @@ pub struct Sampler {
     prev_net: Option<(u64, u64)>,
     prev_disk: Option<(u64, u64)>,
     last: Instant,
-    nvml: Option<Nvml>,
+    gpus: crate::gpu::Gpus,
     sys: Option<System>,
     disks: Option<Disks>,
     networks: Option<Networks>,
@@ -161,6 +168,13 @@ pub struct Sampler {
     cached_volumes: Vec<Volume>,
     cached_addr: (Option<String>, Option<String>, Option<String>),
     cached_procs: Vec<ProcInfo>,
+    last_procs: Instant,
+    hw: Vec<HwSensor>,
+    cached_gpu_procs: Vec<(String, u64)>,
+    /// No Linux /proc (FreeBSD and friends): use the portable sysinfo crate
+    /// for CPU, memory, network, disk I/O and temperatures instead.
+    portable: bool,
+    components: Option<sysinfo::Components>,
 }
 
 impl Sampler {
@@ -177,7 +191,7 @@ impl Sampler {
             prev_net: None,
             prev_disk: None,
             last: Instant::now(),
-            nvml: Nvml::init().ok(),
+            gpus: crate::gpu::Gpus::discover(),
             sys: System::new().ok(),
             disks: Disks::new_with_refreshed_list().ok(),
             networks: Networks::new_with_refreshed_list().ok(),
@@ -186,14 +200,80 @@ impl Sampler {
             cached_volumes: Vec::new(),
             cached_addr: (None, None, None),
             cached_procs: Vec::new(),
+            last_procs: Instant::now(),
+            hw: Vec::new(),
+            cached_gpu_procs: Vec::new(),
+            portable: !Path::new("/proc/stat").exists() || std::env::var_os("BETTERMON_PORTABLE").is_some(),
+            components: None,
         };
         // Prime the delta counters so the first real sample is meaningful.
-        let _ = s.sample(false);
+        let _ = s.sample(false, None);
         s
     }
 
+    fn portable_net(&mut self, only: Option<&str>) -> (u64, u64, Vec<String>) {
+        let Some(nets) = &mut self.networks else { return (0, 0, Vec::new()) };
+        nets.refresh(true);
+        let (mut rx, mut tx, mut names) = (0, 0, Vec::new());
+        for (name, data) in nets.iter() {
+            let name = name.to_string_lossy().to_string();
+            if is_virtual_iface(&name) {
+                continue;
+            }
+            names.push(name.clone());
+            if only.is_some_and(|o| o != name) {
+                continue;
+            }
+            rx += data.total_received();
+            tx += data.total_transmitted();
+        }
+        names.sort();
+        (rx, tx, names)
+    }
+
+    fn portable_disk_io(&mut self) -> (u64, u64) {
+        let Some(disks) = &mut self.disks else { return (0, 0) };
+        disks.refresh(false);
+        disks.iter().fold((0, 0), |(r, w), d| {
+            let u = d.usage();
+            (r + u.total_read_bytes, w + u.total_written_bytes)
+        })
+    }
+
+    fn portable_temps(&mut self) -> Vec<TempReading> {
+        let comps = self.components.get_or_insert_with(|| sysinfo::Components::new_with_refreshed_list().unwrap_or_else(|_| {
+            sysinfo::Components::new().expect("empty component list")
+        }));
+        comps.refresh(false);
+        comps
+            .iter()
+            .filter_map(|c| {
+                let v = c.temperature()?;
+                let l = c.label().to_string();
+                let lower = l.to_lowercase();
+                let group = if lower.contains("cpu") || lower.contains("core") || lower.contains("package") || lower.contains("tdie") {
+                    "CPU"
+                } else if lower.contains("gpu") {
+                    "GPU"
+                } else if lower.contains("nvme") || lower.contains("disk") || lower.contains("ssd") {
+                    "Storage"
+                } else {
+                    "Other"
+                };
+                Some(TempReading { label: l, group: group.into(), value: v, high: c.max(), crit: c.critical() })
+            })
+            .collect()
+    }
+
+    /// Forget the network counters (after switching interface) so the next
+    /// rate isn't a spike.
+    pub fn reset_net(&mut self) {
+        self.prev_net = None;
+        self.cached_addr = (None, None, None);
+    }
+
     /// Take one sample. `want_procs` refreshes the (more expensive) process list.
-    pub fn sample(&mut self, want_procs: bool) -> Snapshot {
+    pub fn sample(&mut self, want_procs: bool, iface_sel: Option<&str>) -> Snapshot {
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f64().max(0.05);
         self.last = now;
@@ -208,7 +288,7 @@ impl Sampler {
         };
 
         // ---- CPU ----
-        let times = read_cpu_times();
+        let times = if self.portable { Vec::new() } else { read_cpu_times() };
         let mut cpu = CpuSnap {
             model: self.static_info.0.clone(),
             physical_cores: self.static_info.4,
@@ -236,12 +316,34 @@ impl Sampler {
         let (f, fmax) = read_cpu_freq();
         cpu.freq_mhz = f;
         cpu.max_freq_mhz = fmax;
+        if self.portable {
+            if let Some(sys) = &mut self.sys {
+                sys.refresh_cpu_all();
+                cpu.total = (sys.global_cpu_usage() / 100.0).clamp(0.0, 1.0);
+                // No user/system split available portably.
+                cpu.user = cpu.total;
+                cpu.cores = sys.cpus().iter().map(|c| (c.usage() / 100.0).clamp(0.0, 1.0)).collect();
+                let n = sys.cpus().len().max(1) as f32;
+                if cpu.freq_mhz == 0.0 {
+                    cpu.freq_mhz = sys.cpus().iter().map(|c| c.frequency() as f32).sum::<f32>() / n;
+                }
+            }
+        }
         if let Ok(l) = System::load_average() {
             cpu.load = (l.one, l.five, l.fifteen);
         }
 
         // ---- Sensors (hwmon) ----
-        let (temps, fans) = read_hwmon();
+        if self.hw.is_empty() || self.ticks % 120 == 1 {
+            self.hw = discover_hwmon();
+        }
+        let (mut temps, fans) = read_hwmon(&mut self.hw, self.ticks % 5 == 1);
+        if !temps.iter().any(|t| t.group == "CPU") {
+            temps.extend(thermal_zone_cpu());
+        }
+        if temps.is_empty() && self.portable {
+            temps.extend(self.portable_temps());
+        }
         cpu.temp = temps
             .iter()
             .find(|t| t.group == "CPU")
@@ -251,37 +353,39 @@ impl Sampler {
         snap.cpu = cpu;
 
         // ---- Memory ----
-        snap.mem = read_meminfo();
+        snap.mem = if self.portable { MemSnap::default() } else { read_meminfo() };
+        if snap.mem.total == 0 {
+            if let Some(sys) = &mut self.sys {
+                sys.refresh_memory();
+                let total = sys.total_memory();
+                let free = sys.free_memory();
+                let avail = sys.available_memory().max(free);
+                let used = sys.used_memory().min(total);
+                snap.mem = MemSnap {
+                    total,
+                    app: used,
+                    cache: avail.saturating_sub(free),
+                    free,
+                    available: avail,
+                    swap_total: sys.total_swap(),
+                    swap_used: sys.used_swap(),
+                };
+            }
+        }
 
         // ---- GPU ----
-        if let Some(nvml) = &self.nvml {
-            if let Ok(dev) = nvml.device_by_index(0) {
-                let mut g = GpuSnap {
-                    name: dev.name().unwrap_or_else(|_| "GPU".into()),
-                    ..Default::default()
-                };
-                if let Ok(u) = dev.utilization_rates() {
-                    g.util = u.gpu as f32 / 100.0;
-                    g.mem_util = u.memory as f32 / 100.0;
-                }
-                if let Ok(m) = dev.memory_info() {
-                    g.vram_used = m.used;
-                    g.vram_total = m.total;
-                }
-                g.temp = dev.temperature(TemperatureSensor::Gpu).ok().map(|t| t as f32);
-                g.power_w = dev.power_usage().ok().map(|p| p as f32 / 1000.0);
-                g.power_limit_w = dev.enforced_power_limit().ok().map(|p| p as f32 / 1000.0);
-                g.clock_mhz = dev.clock_info(Clock::Graphics).ok();
-                g.max_clock_mhz = dev.max_clock_info(Clock::Graphics).ok();
-                g.mem_clock_mhz = dev.clock_info(Clock::Memory).ok();
-                g.fan_pct = dev.fan_speed(0).ok();
-                g.encoder = dev
-                    .encoder_utilization()
-                    .ok()
-                    .map(|e| e.utilization as f32 / 100.0);
+        let (gpus, procs) = self.gpus.sample(want_procs);
+        if let Some(p) = procs {
+            self.cached_gpu_procs = p;
+        }
+        snap.gpu_procs = self.cached_gpu_procs.clone();
+        let multi = gpus.len() > 1;
+        for g in &gpus {
+            // AMD/Intel temperatures already come in through hwmon.
+            if g.vendor == Some(crate::gpu::Vendor::Nvidia) {
                 if let Some(t) = g.temp {
                     snap.temps.push(TempReading {
-                        label: "GPU Core".into(),
+                        label: if multi { format!("{} Core", g.name) } else { "GPU Core".into() },
                         group: "GPU".into(),
                         value: t,
                         high: Some(83.0),
@@ -289,26 +393,26 @@ impl Sampler {
                     });
                 }
                 if let Some(p) = g.fan_pct {
-                    snap.fans.push(FanReading {
-                        label: "GPU Fan".into(),
-                        rpm: None,
-                        pct: Some(p),
-                    });
+                    snap.fans.push(FanReading { label: "GPU Fan".into(), rpm: None, pct: Some(p) });
                 }
-                snap.gpu = Some(g);
             }
         }
+        snap.gpus = gpus;
 
         // ---- Network ----
-        let iface = default_iface();
-        let (rx, tx) = read_net_bytes();
+        let iface = match iface_sel {
+            Some(i) => Some(i.to_string()),
+            None => default_iface(),
+        };
+        let (rx, tx, ifaces) = if self.portable { self.portable_net(iface_sel) } else { read_net_bytes(iface_sel) };
         let mut net = NetSnap {
             iface: iface.clone().unwrap_or_else(|| "—".into()),
+            ifaces,
             rx_total: rx,
             tx_total: tx,
             ..Default::default()
         };
-        if let Some((prx, ptx)) = self.prev_net {
+        if let Some((prx, ptx)) = self.prev_net.filter(|(prx, ptx)| *prx <= rx && *ptx <= tx) {
             net.rx_bps = rx.saturating_sub(prx) as f64 / dt;
             net.tx_bps = tx.saturating_sub(ptx) as f64 / dt;
         }
@@ -320,7 +424,7 @@ impl Sampler {
                 .filter(|v| *v > 0)
                 .map(|v| v as u32);
         }
-        if self.ticks % 10 == 1 {
+        if self.ticks % 10 == 1 || self.cached_addr.2.as_deref().is_none() || iface_sel.is_some_and(|_| self.ticks % 3 == 0) {
             self.cached_addr = (None, None, None);
             if let (Some(nets), Some(ifn)) = (&mut self.networks, &iface) {
                 nets.refresh(true);
@@ -349,7 +453,7 @@ impl Sampler {
         snap.net = net;
 
         // ---- Disks ----
-        let (rd, wr) = read_disk_bytes();
+        let (rd, wr) = if self.portable { self.portable_disk_io() } else { read_disk_bytes() };
         let mut disk = DiskSnap::default();
         if let Some((prd, pwr)) = self.prev_disk {
             disk.read_bps = rd.saturating_sub(prd) as f64 / dt;
@@ -371,8 +475,10 @@ impl Sampler {
                 sys.refresh_processes_specifics(
                     ProcessesToUpdate::All,
                     true,
-                    ProcessRefreshKind::nothing().with_cpu().with_memory(),
+                    ProcessRefreshKind::nothing().with_cpu().with_memory().with_disk_usage(),
                 );
+                let pdt = now.duration_since(self.last_procs).as_secs_f64().max(0.2);
+                self.last_procs = now;
                 let ncpu = snap.cpu.cores.len().max(1) as f32;
                 // Merge threads/instances that share a name (like iStat does for apps).
                 let mut by_name: HashMap<String, ProcInfo> = HashMap::new();
@@ -386,14 +492,21 @@ impl Sampler {
                         pid: pid.as_u32(),
                         cpu: 0.0,
                         mem: 0,
+                        read_bps: 0.0,
+                        write_bps: 0.0,
                     });
                     e.cpu += p.cpu_usage() / 100.0 / ncpu;
                     e.mem += p.memory();
+                    let du = p.disk_usage();
+                    e.read_bps += du.read_bytes as f64 / pdt;
+                    e.write_bps += du.written_bytes as f64 / pdt;
                 }
                 self.cached_procs = by_name.into_values().collect();
             }
         }
         snap.procs = self.cached_procs.clone();
+        snap.batteries = read_batteries();
+        snap.power = crate::power::read();
 
         snap
     }
@@ -502,20 +615,51 @@ fn is_virtual_iface(name: &str) -> bool {
             .any(|p| name.starts_with(p))
 }
 
-fn read_net_bytes() -> (u64, u64) {
+fn read_net_bytes(only: Option<&str>) -> (u64, u64, Vec<String>) {
     let s = fs::read_to_string("/proc/net/dev").unwrap_or_default();
     let mut rx = 0;
     let mut tx = 0;
+    let mut ifaces = Vec::new();
     for l in s.lines().skip(2) {
         let Some((name, rest)) = l.split_once(':') else { continue };
-        if is_virtual_iface(name.trim()) {
+        let name = name.trim();
+        if is_virtual_iface(name) {
+            continue;
+        }
+        ifaces.push(name.to_string());
+        if only.is_some_and(|o| o != name) {
             continue;
         }
         let v: Vec<u64> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
         rx += v.first().copied().unwrap_or(0);
         tx += v.get(8).copied().unwrap_or(0);
     }
-    (rx, tx)
+    ifaces.sort();
+    (rx, tx, ifaces)
+}
+
+fn read_batteries() -> Vec<Battery> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(crate::sys::path("/sys/class/power_supply")) else { return out };
+    for e in rd.flatten() {
+        let p = e.path();
+        let rd = |f: &str| fs::read_to_string(p.join(f)).map(|s| s.trim().to_string()).ok();
+        // Only peripherals here; laptop batteries live in `power`.
+        if rd("type").as_deref() != Some("Battery") || rd("scope").as_deref() != Some("Device") {
+            continue;
+        }
+        let name = rd("model_name")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| e.file_name().to_string_lossy().to_string());
+        out.push(Battery {
+            name,
+            pct: rd("capacity").and_then(|s| s.parse().ok()),
+            level: rd("capacity_level"),
+            status: rd("status").unwrap_or_default(),
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
 }
 
 fn default_iface() -> Option<String> {
@@ -612,93 +756,138 @@ fn collect_volumes(disks: &Disks) -> Vec<Volume> {
     v
 }
 
-fn read_hwmon() -> (Vec<TempReading>, Vec<FanReading>) {
-    let mut temps = Vec::new();
-    let mut fans = Vec::new();
-    let Ok(rd) = fs::read_dir("/sys/class/hwmon") else {
-        return (temps, fans);
-    };
+/// A hwmon input discovered once; only `input` is re-read on each tick.
+#[derive(Debug, Clone)]
+pub struct HwSensor {
+    input: std::path::PathBuf,
+    label: String,
+    group: &'static str,
+    high: Option<f32>,
+    crit: Option<f32>,
+    /// Drive sensors (NVMe/SATA) query the device and are slow to read, so
+    /// they are refreshed less often.
+    slow: bool,
+    fan: bool,
+    last: Option<f32>,
+}
+
+/// Walk /sys/class/hwmon and describe every useful temperature and fan input.
+/// Labels, limits and models are read here only, never per tick.
+fn discover_hwmon() -> Vec<HwSensor> {
+    let mut out = Vec::new();
+    let Ok(rd) = fs::read_dir(crate::sys::path("/sys/class/hwmon")) else { return out };
     let mut dirs: Vec<_> = rd.flatten().map(|e| e.path()).collect();
     dirs.sort();
     let mut nvme_idx = 0;
     for dir in dirs {
         let chip = fs::read_to_string(dir.join("name")).unwrap_or_default().trim().to_string();
         let Ok(entries) = fs::read_dir(&dir) else { continue };
-        let mut files: Vec<String> = entries
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .collect();
+        let mut files: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         files.sort();
         for f in &files {
             if let Some(idx) = f.strip_prefix("temp").and_then(|r| r.strip_suffix("_input")) {
-                let Some(raw) = read_num(&dir.join(f)) else { continue };
-                let value = raw as f32 / 1000.0;
-                if !(-40.0..=150.0).contains(&value) {
-                    continue;
-                }
                 let raw_label = fs::read_to_string(dir.join(format!("temp{idx}_label")))
                     .map(|s| s.trim().to_string())
                     .unwrap_or_else(|_| format!("temp{idx}"));
-                let high = read_num(&dir.join(format!("temp{idx}_max")))
-                    .map(|v| v as f32 / 1000.0)
-                    .filter(|v| *v > 0.0 && *v < 150.0);
-                let crit = read_num(&dir.join(format!("temp{idx}_crit")))
-                    .map(|v| v as f32 / 1000.0)
-                    .filter(|v| *v > 0.0 && *v < 150.0);
-                let (group, label) = match chip.as_str() {
+                let limit = |n: &str| {
+                    read_num(&dir.join(format!("temp{idx}_{n}"))).map(|v| v as f32 / 1000.0).filter(|v| *v > 0.0 && *v < 150.0)
+                };
+                let (group, label, slow) = match chip.as_str() {
                     "k10temp" | "zenpower" => {
                         let l = match raw_label.as_str() {
                             "Tctl" | "Tdie" => "CPU Package".to_string(),
                             l if l.starts_with("Tccd") => format!("CPU CCD {}", &l[4..]),
                             l => format!("CPU {l}"),
                         };
-                        ("CPU", l)
+                        ("CPU", l, false)
                     }
-                    "coretemp" => ("CPU", raw_label.replace("Package id 0", "CPU Package")),
+                    "coretemp" => ("CPU", raw_label.replace("Package id 0", "CPU Package"), false),
+                    // ARM SoCs (Raspberry Pi, Rockchip, Apple via Asahi …)
+                    "cpu_thermal" | "cpu-thermal" | "soc_thermal" | "cpu0_thermal" | "scpi_sensors" | "macsmc_hwmon" => {
+                        ("CPU", if raw_label.starts_with("temp") { "CPU".to_string() } else { format!("CPU {raw_label}") }, false)
+                    }
+                    "i915" | "xe" => ("GPU", format!("GPU {}", if raw_label.starts_with("temp") { "Core" } else { raw_label.as_str() }), false),
+                    "nouveau" => ("GPU", "GPU Core".to_string(), false),
                     "nvme" => {
                         if raw_label != "Composite" {
                             continue;
                         }
-                        let model = fs::read_to_string(dir.join("device/model"))
-                            .map(|s| s.trim().to_string())
-                            .unwrap_or_default();
+                        let model = fs::read_to_string(dir.join("device/model")).map(|s| s.trim().to_string()).unwrap_or_default();
                         nvme_idx += 1;
-                        let l = if model.is_empty() {
-                            format!("NVMe SSD {nvme_idx}")
-                        } else {
-                            model
-                        };
-                        ("Storage", l)
+                        ("Storage", if model.is_empty() { format!("NVMe SSD {nvme_idx}") } else { model }, true)
                     }
-                    "drivetemp" => ("Storage", "Hard Drive".to_string()),
-                    "amdgpu" => ("GPU", format!("GPU {raw_label}")),
-                    "acpitz" => ("System", "ACPI Thermal Zone".to_string()),
-                    c if c.starts_with("nct") || c.starts_with("it8") => ("Motherboard", raw_label),
-                    c if c.contains("wifi") || c.starts_with("iwl") || c.starts_with("mt7") => {
-                        ("Network", "Wi-Fi".to_string())
-                    }
-                    c => ("Other", format!("{c} {raw_label}")),
+                    "drivetemp" => ("Storage", "Hard Drive".to_string(), true),
+                    "amdgpu" => ("GPU", format!("GPU {}", match raw_label.as_str() { "edge" => "Edge", "junction" => "Hotspot", "mem" => "Memory", l => l }), false),
+                    "acpitz" => ("System", "ACPI Thermal Zone".to_string(), false),
+                    c if c.starts_with("nct") || c.starts_with("it8") => ("Motherboard", raw_label, false),
+                    c if c.contains("wifi") || c.starts_with("iwl") || c.starts_with("mt7") => ("Network", "Wi-Fi".to_string(), false),
+                    c => ("Other", format!("{c} {raw_label}"), false),
                 };
-                temps.push(TempReading {
+                out.push(HwSensor {
+                    input: dir.join(f),
                     label,
-                    group: group.to_string(),
-                    value,
-                    high,
-                    crit,
+                    group,
+                    high: limit("max"),
+                    crit: limit("crit"),
+                    slow,
+                    fan: false,
+                    last: None,
                 });
             }
             if let Some(idx) = f.strip_prefix("fan").and_then(|r| r.strip_suffix("_input")) {
-                let rpm = read_num(&dir.join(f)).map(|v| v as u32);
                 let label = fs::read_to_string(dir.join(format!("fan{idx}_label")))
                     .map(|s| s.trim().to_string())
                     .unwrap_or_else(|_| format!("Fan {idx}"));
-                if rpm.is_some_and(|r| r > 0) {
-                    fans.push(FanReading { label, rpm, pct: None });
-                }
+                out.push(HwSensor { input: dir.join(f), label, group: "Fans", high: None, crit: None, slow: false, fan: true, last: None });
             }
         }
     }
+    out
+}
+
+/// Read current values for the discovered sensors. Slow (drive) sensors are
+/// only re-read when `include_slow` is set; otherwise their last value is used.
+fn read_hwmon(sensors: &mut [HwSensor], include_slow: bool) -> (Vec<TempReading>, Vec<FanReading>) {
+    let mut temps = Vec::new();
+    let mut fans = Vec::new();
+    for s in sensors.iter_mut() {
+        if !s.slow || include_slow || s.last.is_none() {
+            s.last = read_num(&s.input).map(|v| if s.fan { v as f32 } else { v as f32 / 1000.0 });
+        }
+        let Some(v) = s.last else { continue };
+        if s.fan {
+            if v > 0.0 {
+                fans.push(FanReading { label: s.label.clone(), rpm: Some(v as u32), pct: None });
+            }
+        } else if (-40.0..=150.0).contains(&v) {
+            temps.push(TempReading { label: s.label.clone(), group: s.group.to_string(), value: v, high: s.high, crit: s.crit });
+        }
+    }
     (temps, fans)
+}
+
+/// CPU temperature from /sys/class/thermal when no hwmon driver provides
+/// one (common on ARM boards and some laptops).
+fn thermal_zone_cpu() -> Vec<TempReading> {
+    let mut best: Option<(usize, f32)> = None;
+    // Lower index = better match.
+    const PREF: [&str; 7] = ["x86_pkg_temp", "cpu-thermal", "cpu_thermal", "cpu0-thermal", "soc-thermal", "soc_thermal", "acpitz"];
+    for z in crate::sys::list(crate::sys::path("/sys/class/thermal")) {
+        if !z.file_name().is_some_and(|n| n.to_string_lossy().starts_with("thermal_zone")) {
+            continue;
+        }
+        let Some(t) = crate::sys::read(z.join("type")) else { continue };
+        let Some(rank) = PREF.iter().position(|p| *p == t) else { continue };
+        let Some(v) = crate::sys::num(z.join("temp")).map(|v| v as f32 / 1000.0).filter(|v| *v > -40.0 && *v < 150.0) else {
+            continue;
+        };
+        if best.is_none_or(|(r, _)| rank < r) {
+            best = Some((rank, v));
+        }
+    }
+    best.map(|(_, v)| TempReading { label: "CPU".into(), group: "CPU".into(), value: v, high: None, crit: None })
+        .into_iter()
+        .collect()
 }
 
 // ---------- formatting helpers ----------
@@ -722,7 +911,24 @@ pub fn fmt_bytes(b: u64) -> String {
     }
 }
 
-pub fn fmt_rate(bps: f64) -> String {
+/// Rate with a choice of bytes (KB/s) or bits (Kbps, decimal).
+pub fn fmt_rate_u(bps: f64, bits: bool) -> String {
+    if bits {
+        const U: [&str; 5] = ["bps", "Kbps", "Mbps", "Gbps", "Tbps"];
+        let mut v = bps * 8.0;
+        let mut i = 0;
+        while v >= 1000.0 && i < U.len() - 1 {
+            v /= 1000.0;
+            i += 1;
+        }
+        return if i == 0 || v >= 100.0 {
+            format!("{:.0} {}", v, U[i])
+        } else if v >= 10.0 {
+            format!("{:.1} {}", v, U[i])
+        } else {
+            format!("{:.2} {}", v, U[i])
+        };
+    }
     const U: [&str; 5] = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
     let mut v = bps;
     let mut i = 0;
@@ -742,7 +948,17 @@ pub fn fmt_rate(bps: f64) -> String {
 }
 
 /// Compact form for the panel: always ~5 characters.
-pub fn fmt_rate_short(bps: f64) -> String {
+pub fn fmt_rate_short(bps: f64, bits: bool) -> String {
+    if bits {
+        const U: [&str; 5] = ["b", "k", "m", "g", "t"];
+        let mut v = bps * 8.0;
+        let mut i = 0;
+        while v >= 1000.0 && i < U.len() - 1 {
+            v /= 1000.0;
+            i += 1;
+        }
+        return if v >= 10.0 || i == 0 { format!("{:.0}{}", v, U[i]) } else { format!("{:.1}{}", v, U[i]) };
+    }
     const U: [&str; 5] = ["B", "K", "M", "G", "T"];
     let mut v = bps;
     let mut i = 0;

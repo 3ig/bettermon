@@ -19,37 +19,38 @@ impl History {
         self.buf.push_back(if v.is_finite() { v } else { 0.0 });
     }
 
-    pub fn capacity(&self) -> usize {
-        self.cap
-    }
 
-    pub fn len(&self) -> usize {
-        self.buf.len()
-    }
 
-    pub fn get(&self, i: usize) -> f32 {
-        self.buf.get(i).copied().unwrap_or(0.0)
-    }
 
-    pub fn values(&self) -> Vec<f32> {
-        self.buf.iter().copied().collect()
-    }
 
     pub fn last_n(&self, n: usize) -> Vec<f32> {
         let skip = self.buf.len().saturating_sub(n);
         self.buf.iter().skip(skip).copied().collect()
     }
 
-    pub fn max(&self) -> f32 {
-        self.buf.iter().copied().fold(0.0, f32::max)
-    }
 
-    #[allow(dead_code)]
-    pub fn avg(&self) -> f32 {
-        if self.buf.is_empty() {
-            0.0
-        } else {
-            self.buf.iter().sum::<f32>() / self.buf.len() as f32
+}
+
+impl History {
+    /// The most recent `n` samples reduced to at most `points` values.
+    /// `peak` keeps bucket maxima (good for bursty rates); otherwise averages.
+    pub fn window(&self, n: usize, points: usize, peak: bool) -> Vec<f32> {
+        let v = self.last_n(n);
+        if v.len() <= points || points == 0 {
+            return v;
         }
+        let bucket = v.len() as f32 / points as f32;
+        (0..points)
+            .map(|i| {
+                let a = (i as f32 * bucket) as usize;
+                let b = (((i + 1) as f32 * bucket) as usize).clamp(a + 1, v.len());
+                let s = &v[a..b];
+                if peak {
+                    s.iter().copied().fold(0.0, f32::max)
+                } else {
+                    s.iter().sum::<f32>() / s.len() as f32
+                }
+            })
+            .collect()
     }
 }
